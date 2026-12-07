@@ -164,7 +164,8 @@
         primaryId: (video || audio).id, type, video: video || null, audio: audio || null, ambiguous: false, reason: '',
         durationSec: vm.durationSec || am.durationSec || null, height: vm.height || null,
         size: members.reduce((s, x) => s + (x.meta.totalSize || 0), 0) || null,
-        lastSeen: Math.max.apply(null, members.map((x) => x.lastSeen || 0))
+        lastSeen: Math.max.apply(null, members.map((x) => x.lastSeen || 0)),
+        firstSeen: Math.min.apply(null, members.map((x) => x.time || x.lastSeen || 0))
       }, extra || {});
     };
     const single = [];
@@ -350,6 +351,110 @@
     };
   }
 
-  const api = { inspectHead, isCompleteMp4, group, mergeAv, describeUrl, decodeEfg, createDiag, scrub, redactText, fnv, HEAD_BYTES, HEAD_MAX_BYTES, DURATION_TOL, PAIR_WINDOW_MS, DIAG_MAX };
+  // ---------------- desni klik: ujemanje po trajanju, odločitev, imena ----------------
+  const TIEBREAK_MS = 10000;        // tok, ki se je zadnji prenašal v tem času pred klikom (in video se predvaja), je nedvoumen izbor
+  const NAME_MAX = 120;             // največja dolžina imena datoteke (brez končnice)
+  const VIEW_SLACK_MS = 60000;      // čas prve zaznave velja kot čas ogleda, če je največ (trajanje + toliko) pred klikom
+
+  /** Trajanje mora biti končno število > 0. */
+  function validDuration(d) { return typeof d === 'number' && Number.isFinite(d) && d > 0; }
+
+  /** Skupine (vnosi) s trajanjem znotraj tolerance; par video + zvok je ena skupina. Neveljavno trajanje: nobenega ujemanja. */
+  function matchByDuration(groups, durationSec, tol) {
+    if (!validDuration(durationSec)) return [];
+    const t = tol === undefined ? DURATION_TOL : tol;
+    return (groups || []).filter((g) => g && validDuration(g.durationSec) && Math.abs(g.durationSec - durationSec) <= t + 1e-9);
+  }
+
+  /**
+   * Tiebreaker: SAMO če je nedvoumen. Med ujemajočimi je natanko ena skupina, ki se je prenašala v zadnjih 10 s pred klikom,
+   * in video se predvaja (ni paused). Sicer null (pravilo b: ne ugibaj).
+   */
+  function pickByPlayback(matches, info, now) {
+    if (!info || info.paused !== false) return null;
+    const t = Number.isFinite(now) ? now : Date.now();
+    const recent = (matches || []).filter((g) => g.lastSeen && g.lastSeen <= t + 1000 && t - g.lastSeen <= TIEBREAK_MS);
+    return recent.length === 1 ? recent[0] : null;
+  }
+
+  /**
+   * Odločitev ob kliku. info: {duration, paused, srcKind:'blob'|'http'|'none', src, clickTime}
+   * @returns {{decision:'start'|'direct'|'ambiguous'|'none', matches:Array, tiebreak:boolean, picked:object|null}}
+   * Vrstni red: eno ujemanje po trajanju (pravi par z zvokom) → navaden http(s) src (neposredno) → tiebreaker → dvoumno → nobenega.
+   */
+  function decide(groups, info, tol) {
+    info = info || {};
+    const matches = matchByDuration(groups, info.duration, tol);
+    if (matches.length === 1) return { decision: 'start', matches, tiebreak: false, picked: matches[0] };
+    if (info.srcKind === 'http' && info.src) return { decision: 'direct', matches, tiebreak: false, picked: null };
+    if (matches.length > 1) {
+      const p = pickByPlayback(matches, info, info.clickTime);
+      return p ? { decision: 'start', matches, tiebreak: true, picked: p } : { decision: 'ambiguous', matches, tiebreak: false, picked: null };
+    }
+    return { decision: 'none', matches, tiebreak: false, picked: null };
+  }
+
+  /** Čas ogleda: čas prve zaznave skupine, če je pred klikom največ (trajanje + 60 s); sicer čas klika. */
+  function viewTime(firstSeen, clickTime, durationSec) {
+    if (!Number.isFinite(clickTime)) return firstSeen;
+    if (Number.isFinite(firstSeen) && firstSeen <= clickTime && clickTime - firstSeen <= (durationSec || 0) * 1000 + VIEW_SLACK_MS) return firstSeen;
+    return clickTime;
+  }
+
+  const pad = (n, w) => String(n).padStart(w || 2, '0');
+  /** m.ss ali h.mm.ss (zaokroženo na sekundo). */
+  function fmtDuration(sec) {
+    if (!validDuration(sec)) return '';
+    const s = Math.round(sec), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+    return h ? `${h}.${pad(m)}.${pad(x)}` : `${m}.${pad(x)}`;
+  }
+  /** YYYY-MM-DD HH-mm v lokalnem času brskalnika. */
+  function fmtWhen(when) {
+    const d = when instanceof Date ? when : new Date(when);
+    if (!Number.isFinite(d.getTime())) return '';
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}`;
+  }
+  /** HH:mm:ss lokalno (za opis vnosa v oknu). */
+  function fmtClock(when) {
+    const d = new Date(when);
+    return Number.isFinite(d.getTime()) ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` : '';
+  }
+  function providerOf(url) {
+    let h = '';
+    try { h = new URL(url).hostname; } catch (e) { h = String(url || ''); }
+    if (/(^|\.)fbcdn\.net$/i.test(h)) return 'FB';
+    if (/(^|\.)cdninstagram\.com$/i.test(h)) return 'IG';
+    return '';
+  }
+  /** 4 znaki iz zgoščene poti (brez poizvedbe, torej brez podpisa). */
+  function uniqOf(url) {
+    try { return fnv(new URL(url).pathname).slice(0, 4); } catch (e) { return ''; }
+  }
+  function cleanPart(s) {
+    return String(s || '').normalize('NFC')
+      .replace(/[‒-―−]/g, '-')
+      .replace(/[\u0000-\u001f\u007f\\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  /**
+   * Ime datoteke (brez končnice) iz tega, kar je znano: avtor, čas ogleda, trajanje, ponudnik, uniq.
+   * Skupaj največ 120 znakov; okleščen je avtor, ne dodatki. Brez končnih pik in presledkov.
+   * @param {{author?:string, when?:number|Date, durationSec?:number, kind?:string, provider?:string, uniq?:string}} o
+   */
+  function buildFileName(o) {
+    o = o || {};
+    const tail = [o.when !== undefined && o.when !== null ? fmtWhen(o.when) : '', fmtDuration(o.durationSec), cleanPart(o.provider), cleanPart(o.uniq)].filter(Boolean).join(' ');
+    let author = cleanPart(o.author);
+    const room = NAME_MAX - (tail ? tail.length + 1 : 0);
+    if (author.length > room) author = author.slice(0, Math.max(0, room)).trim();
+    let name = [author, tail].filter(Boolean).join(' ').replace(/[. ]+$/g, '').replace(/^[. ]+/, '');
+    if (name.length > NAME_MAX) name = name.slice(0, NAME_MAX).replace(/[. ]+$/g, '');
+    return name || 'posnetek';
+  }
+  /** Razločljiv opis vrste vnosa za okno. */
+  function kindText(type) {
+    return type === 'pair' ? 'združeno video + zvok' : (type === 'av' ? 'video + zvok' : (type === 'audio' ? 'samo zvok' : 'samo video'));
+  }
+
+  const api = { matchByDuration, pickByPlayback, decide, viewTime, buildFileName, fmtDuration, fmtWhen, fmtClock, providerOf, uniqOf, kindText, validDuration, TIEBREAK_MS, NAME_MAX, inspectHead, isCompleteMp4, group, mergeAv, describeUrl, decodeEfg, createDiag, scrub, redactText, fnv, HEAD_BYTES, HEAD_MAX_BYTES, DURATION_TOL, PAIR_WINDOW_MS, DIAG_MAX };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SSFb = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
