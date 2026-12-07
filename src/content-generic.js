@@ -9,6 +9,58 @@
   if (window.__ssGenericLoaded) return;
   window.__ssGenericLoaded = true;
 
+  // ---- desni klik na video (v vseh okvirjih): zapomni si zadnjo točko in video elemente pod njo ----
+  const isMedia = (e) => !!e && (e.tagName === 'VIDEO' || e.tagName === 'AUDIO');
+  let lastCtx = null;
+  /** Najbližji video v istem vsebniku (do 8 prednikov više), če pod točko ni nobenega; ob dvomu null (ne ugibaj). */
+  function nearbyVideo(start, x, y) {
+    let n = start;
+    for (let i = 0; n && i < 8; i++, n = n.parentElement) {
+      if (!n.querySelectorAll) continue;
+      const vs = Array.from(n.querySelectorAll('video, audio'));
+      if (!vs.length) continue;
+      if (vs.length === 1) return vs[0];
+      const hit = vs.filter((v) => { const r = v.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; });
+      return hit.length === 1 ? hit[0] : null;
+    }
+    return null;
+  }
+  document.addEventListener('contextmenu', (ev) => {
+    try {
+      let list = [];
+      if (document.elementsFromPoint) list = Array.from(document.elementsFromPoint(ev.clientX, ev.clientY)).filter(isMedia);
+      if (!list.length && isMedia(ev.target)) list = [ev.target];
+      let el = list.length === 1 ? list[0] : null;
+      if (list.length > 1) el = list[0]; // vgnezdeni predvajalniki: zgornji pod točko
+      if (!el) el = nearbyVideo(ev.target, ev.clientX, ev.clientY);
+      lastCtx = { t: Date.now(), x: ev.clientX, y: ev.clientY, el, under: list.length };
+    } catch (e) { lastCtx = null; }
+  }, true);
+
+  function ctxQuery(msg) {
+    let el = null;
+    try {
+      if (msg.targetElementId != null && browser.menus && browser.menus.getTargetElement) {
+        const t = browser.menus.getTargetElement(msg.targetElementId);
+        if (isMedia(t)) el = t;
+        else if (t) el = nearbyVideo(t, lastCtx ? lastCtx.x : 0, lastCtx ? lastCtx.y : 0);
+      }
+    } catch (e) { /* ni na voljo */ }
+    if (!el && lastCtx && lastCtx.el && Date.now() - lastCtx.t < 60000) el = lastCtx.el;
+    if (!el) return { ok: true, found: false, clickTime: lastCtx ? lastCtx.t : Date.now() };
+    const dur = typeof el.duration === 'number' && Number.isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 1000) / 1000 : null;
+    const cs = el.currentSrc || el.src || '';
+    const srcKind = /^https?:/i.test(cs) ? 'http' : (/^blob:/i.test(cs) ? 'blob' : 'none');
+    let author = null;
+    try { author = typeof SSFbAuthor !== 'undefined' ? SSFbAuthor.readAuthor(document, el) : null; } catch (e) { author = null; }
+    return {
+      ok: true, found: true, duration: dur, currentTime: Math.round((el.currentTime || 0) * 1000) / 1000, paused: !!el.paused, ended: !!el.ended,
+      readyState: el.readyState, videoWidth: el.videoWidth || 0, videoHeight: el.videoHeight || 0,
+      srcKind, src: srcKind === 'http' ? cs : null, clickTime: lastCtx && lastCtx.t ? lastCtx.t : Date.now(),
+      author: author ? author.name : null, authorSrc: author ? author.src : null
+    };
+  }
+
   const pageFetch = (typeof content !== 'undefined' && content.fetch) ? content.fetch.bind(content) : fetch.bind(window);
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg || !msg.type) return undefined;
@@ -24,6 +76,7 @@
         }
       })();
     }
+    if (msg.type === 'ss-g-ctx-query') return Promise.resolve(ctxQuery(msg));
     if (msg.type === 'ss-gupdate' && isTop) { setState(msg.state); return Promise.resolve(true); }
     return undefined;
   });
