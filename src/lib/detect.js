@@ -22,6 +22,25 @@
   const HLS_TYPES = /^(application\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)|audio\/(mpegurl|x-mpegurl)|application\/x-mpegurl)/i;
   const DASH_TYPES = /^application\/dash\+xml/i;
 
+  // Facebook/Instagram CDN: predvajalnik zahteva kose datoteke z ?bytestart=X&byteend=Y; strežnik na takšen URL vrne SAMO ta kos
+  // (brez ftyp/moov). Za prenos zato vedno uporabimo URL brez teh dveh parametrov (ostali parametri, tudi podpis, ostanejo).
+  const FB_CDN_HOST_RE = /(^|\.)(fbcdn\.net|cdninstagram\.com)$/i;
+  function isFbCdnHost(hostname) { return FB_CDN_HOST_RE.test(String(hostname || '')); }
+  /** @returns {{url:string, chunk:null|{bytestart:string|null, byteend:string|null}}} */
+  function normalizeFbUrl(url) {
+    const u = parse(url);
+    if (!u || !isFbCdnHost(u.hostname) || !u.search) return { url, chunk: null };
+    const keep = [];
+    const chunk = { bytestart: null, byteend: null };
+    let found = false;
+    for (const part of u.search.slice(1).split('&')) {
+      const m = /^(bytestart|byteend)(?:=(.*))?$/i.exec(part);
+      if (m) { chunk[m[1].toLowerCase()] = m[2] === undefined ? '' : m[2]; found = true; } else if (part) keep.push(part);
+    }
+    if (!found) return { url, chunk: null };
+    return { url: u.origin + u.pathname + (keep.length ? '?' + keep.join('&') : ''), chunk };
+  }
+
   function parse(u) { try { return new URL(u); } catch (e) { return null; } }
   function hdr(headers, name) {
     if (!headers) return null;
@@ -58,7 +77,8 @@
     const ext = (/\.([a-z0-9]{2,5})$/i.exec(path) || [])[1];
     const e = ext ? ext.toLowerCase() : '';
     const keyPath = u.origin + u.pathname;
-    const key = (e === 'm3u8' || e === 'mpd') ? keyPath : keyPath + u.search;
+    const fbHost = isFbCdnHost(u.hostname);
+    const key = (e === 'm3u8' || e === 'mpd' || fbHost) ? keyPath : keyPath + u.search;
 
     if (e === 'm3u8' || HLS_TYPES.test(ct)) {
       if (e === 'm3u' && !HLS_TYPES.test(ct)) return null;
@@ -81,10 +101,17 @@
     else if (isAudioCt || (isOctet && audioExt)) audioOnly = true;
     else return null;
     if (r.contentRange && /^bytes\s+\d+-\d+\/\*/.test(r.contentRange)) return null; // neznana velikost
+    // FB CDN: odziv je velikost KOSA, prave velikosti ne poznamo, dokler ne preverimo začetka datoteke; zato brez spodnje meje.
+    const nb = fbHost ? normalizeFbUrl(r.url) : null;
+    const hasTotal = !!(r.contentRange && /\/\d+\s*$/.test(r.contentRange));
     const min = audioOnly ? MIN_AUDIO_BYTES : MIN_VIDEO_BYTES;
-    if (size !== null && size < min) return null;
+    if (!fbHost && size !== null && size < min) return null;
     // Ad/predogled po imenu
-    const out = { kind: 'mp4', audioOnly, size, key: (videoExt || audioExt) ? keyPath : keyPath + u.search };
+    const out = { kind: 'mp4', audioOnly, size, key: (videoExt || audioExt || fbHost) ? keyPath : keyPath + u.search };
+    if (fbHost) {
+      out.fb = true; out.url = nb.url; out.chunk = nb.chunk;
+      if (nb.chunk && !hasTotal) out.size = null; // velikost kosa ni velikost datoteke
+    }
     if (PREVIEW_RE.test(path)) out.small = true;
     // 'ext' za predlogo imena
     out.ext = (isVideoCt && /webm/.test(ct)) ? 'webm' : (e && /^(mp4|m4v|mov|webm|mkv|m4a|mp3|ogg|oga|opus|flac|wav)$/.test(e) ? e : (/webm/.test(ct) ? 'webm' : (/ogg/.test(ct) ? 'ogg' : (audioOnly ? 'm4a' : 'mp4'))));
@@ -125,6 +152,6 @@
     return t || fallback || 'posnetek';
   }
 
-  const api = { classify, flags, score, nameFromTitle, sizeOf, hdr, MIN_VIDEO_BYTES, MIN_AUDIO_BYTES, SHORT_SEC };
+  const api = { classify, normalizeFbUrl, isFbCdnHost, flags, score, nameFromTitle, sizeOf, hdr, MIN_VIDEO_BYTES, MIN_AUDIO_BYTES, SHORT_SEC };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SSDetect = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
