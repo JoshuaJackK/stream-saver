@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Stream Saver (posnetki predavanj)",
   "short_name": "Stream Saver",
-  "version": "1.2.9",
+  "version": "1.2.10",
   "description": "Shrani posnetke in prepise predavanj iz Microsoft Stream (SharePoint, OneDrive, Teams) za osebno uporabo brez povezave. Brez DRM.",
   "minimum_chrome_version": "116",
   "icons": {
