@@ -59,7 +59,9 @@ const PopupGen = (() => {
     if (!g.streams.length) {
       hideAll();
       $('genForm').hidden = false; $('genForm').classList.add('empty');
-      ctx.setStatus(justEnabled ? 'Zaznavanje je vklopljeno. Osveži stran z videom (F5), ga predvajaj nekaj sekund in znova odpri to okno.' : 'Ni zaznanega toka. Predvajaj video nekaj sekund (če si zaznavanje pravkar vklopil, najprej osveži stran z F5). Videi, ki jih predvajalnik zahteva iz delavcev (Web Worker), morda niso vidni.', 'warn');
+      if (g.fbPending) ctx.setStatus('Preverjam Facebookov posnetek …', 'warn');
+      else if (g.fbWarning) ctx.setStatus(g.fbWarning, 'err');
+      else ctx.setStatus(justEnabled ? 'Zaznavanje je vklopljeno. Osveži stran z videom (F5), ga predvajaj nekaj sekund in znova odpri to okno.' : 'Ni zaznanega toka. Predvajaj video nekaj sekund (če si zaznavanje pravkar vklopil, najprej osveži stran z F5). Videi, ki jih predvajalnik zahteva iz delavcev (Web Worker), morda niso vidni.', 'warn');
       loadDismissed();
       return true;
     }
@@ -71,6 +73,7 @@ const PopupGen = (() => {
     if (s2 !== sig) { sig = s2; renderList(); }
     const cur = curStream();
     $('genStart').disabled = !cur || !!cur.drm || !!cur.live;
+    if (cur && cur.fbType === 'audio') $('genMode').value = 'audio';
     const drm = g.streams.some((x) => x.drm);
     ctx.setStatus(`Zaznanih tokov: ${g.streams.length}. Izberi tok, preveri ime datoteke in klikni »Prenesi«.` + (drm ? ' Posnetki z DRM niso prenosljivi.' : ''), 'ok');
     loadDismissed();
@@ -120,6 +123,15 @@ const PopupGen = (() => {
     catch (e) { $('genCmd').select(); $('note').textContent = 'Kopiranje ni uspelo – označi besedilo in pritisni Ctrl+C.'; }
   }
 
+  async function diagOp(op, on) {
+    try {
+      const r = await browser.runtime.sendMessage({ type: 'ss-g-diag', op, on });
+      if (r && r.available) { $('genDiagOn').checked = !!r.on; $('genDiagCount').textContent = r.on ? ' · vnosov: ' + r.count : ''; }
+      else $('genDiag').hidden = true;
+      return r;
+    } catch (e) { return null; }
+  }
+
   function wire() {
     $('genEnable').addEventListener('click', () => {
       // permissions.request mora biti poklican neposredno iz klika
@@ -155,6 +167,15 @@ const PopupGen = (() => {
       } });
       ctx.refresh();
     });
+    $('genDiagOn').addEventListener('change', async () => { await diagOp('set', $('genDiagOn').checked); });
+    $('genDiagClear').addEventListener('click', () => diagOp('clear'));
+    $('genDiagCopy').addEventListener('click', async () => {
+      const r = await diagOp('export');
+      if (!r || !r.text) return;
+      try { await navigator.clipboard.writeText(r.text); $('note').textContent = 'Diagnostika kopirana v odložišče (' + r.count + ' vnosov, brez podpisov).'; }
+      catch (e) { $('genCmd').hidden = false; $('genCmd').value = r.text; $('genCmd').select(); $('note').textContent = 'Kopiranje ni uspelo – označi besedilo in pritisni Ctrl+C.'; }
+    });
+    diagOp('get');
     $('genCopyFfmpeg').addEventListener('click', () => copyCmd('ffmpeg'));
     $('genCopyYtdlp').addEventListener('click', () => copyCmd('ytdlp'));
     browser.storage.local.get(['gmode', 'concurrency']).then((st) => {
