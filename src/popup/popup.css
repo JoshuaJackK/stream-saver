@@ -25,3 +25,8 @@ h2 { font-size: 13px; margin: 14px 0 6px; padding-top: 10px; border-top: 1px sol
 .stream { display: block; padding: 6px 4px; border-bottom: 1px solid #ddd; cursor: pointer; font-weight: normal; margin: 0; }
 .stream input { margin-right: 6px; } .stream .tag { display: inline-block; min-width: 38px; font-weight: 700; }
 .stream .fl { display: block; margin-left: 20px; font-size: 12px; color: #a15c00; } .stream .bad { color: #b3261e; }
+
+.filter { background: #fff3e0; border: 1px solid #e65100; border-radius: 4px; padding: 6px 8px; margin: 4px 0 6px; font-size: 12px; }
+.filter button { margin-left: 6px; }
+.stream .desc { display: block; margin-left: 20px; font-size: 12px; opacity: .8; }
+@media (prefers-color-scheme: dark) { .filter { background: #3b2a1a; color: #f0f0f4; } }

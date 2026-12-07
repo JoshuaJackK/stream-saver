@@ -3,7 +3,7 @@
 'use strict';
 const PopupGen = (() => {
   const $ = (id) => document.getElementById(id);
-  let g = null, tabId = null, sel = null, sig = '', named = false, justEnabled = false, host = '', dismissedHere = false;
+  let g = null, tabId = null, sel = null, sig = '', named = false, nameFor = null, edited = false, justEnabled = false, host = '', dismissedHere = false;
   const ctx = { setStatus: null, fmtMB: null, fmtTime: null, refresh: null, showMain: null, saveSettings: null };
 
   const fmtDur = (s) => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h} h ${m} min` : (m ? `${m} min ${x} s` : `${x} s`); };
@@ -59,7 +59,8 @@ const PopupGen = (() => {
     if (!g.streams.length) {
       hideAll();
       $('genForm').hidden = false; $('genForm').classList.add('empty');
-      if (g.fbPending) ctx.setStatus('Preverjam Facebookov posnetek …', 'warn');
+      if (g.filter) ctx.setStatus(g.filter.message, 'warn');
+      else if (g.fbPending) ctx.setStatus('Preverjam Facebookov posnetek …', 'warn');
       else if (g.fbWarning) ctx.setStatus(g.fbWarning, 'err');
       else ctx.setStatus(justEnabled ? 'Zaznavanje je vklopljeno. Osveži stran z videom (F5), ga predvajaj nekaj sekund in znova odpri to okno.' : 'Ni zaznanega toka. Predvajaj video nekaj sekund (če si zaznavanje pravkar vklopil, najprej osveži stran z F5). Videi, ki jih predvajalnik zahteva iz delavcev (Web Worker), morda niso vidni.', 'warn');
       loadDismissed();
@@ -67,9 +68,15 @@ const PopupGen = (() => {
     }
     $('genPerm').hidden = true; $('genList').hidden = false; $('genForm').hidden = false; $('genForm').classList.remove('empty');
     $('common').hidden = false;
-    if (!named) { $('filename').value = g.defaultName || 'posnetek'; named = true; }
     if (!sel || !g.streams.some((x) => x.id === sel)) sel = g.mainId;
-    const s2 = JSON.stringify([g.streams.map((x) => [x.id, x.size, x.durationSec, x.quality, x.live, x.drm, x.probing, x.audioOnly, (x.variants || []).length]), sel]);
+    // ime: privzeto iz naslova strani; pri Facebooku svoje za vsak vnos (dokler ga uporabnik ne spremeni sam)
+    const curName = curStream();
+    const wantName = (curName && curName.name) || g.defaultName || 'posnetek';
+    if (!named || (!edited && nameFor !== sel)) { $('filename').value = wantName; named = true; nameFor = sel; }
+    const fb = g.filter;
+    $('genFilter').hidden = !fb;
+    if (fb) $('genFilterMsg').textContent = fb.message + (fb.total > fb.shown ? ` (prikazanih ${fb.shown} od ${fb.total})` : '');
+    const s2 = JSON.stringify([g.streams.map((x) => [x.id, x.size, x.durationSec, x.quality, x.live, x.drm, x.probing, x.audioOnly, (x.variants || []).length, x.name]), sel]);
     if (s2 !== sig) { sig = s2; renderList(); }
     const cur = curStream();
     $('genStart').disabled = !cur || !!cur.drm || !!cur.live;
@@ -99,6 +106,16 @@ const PopupGen = (() => {
       if (st.drm) { const d = document.createElement('span'); d.className = 'fl bad'; d.textContent = 'Posnetek je zaščiten z DRM – prenos ni mogoč.'; lab.appendChild(d); }
       else if (st.live) { const d = document.createElement('span'); d.className = 'fl bad'; d.textContent = 'Živi prenos – ni podprt.'; lab.appendChild(d); }
       if (st.note) { const d = document.createElement('span'); d.className = 'fl'; d.textContent = 'Opomba: ' + st.note; lab.appendChild(d); }
+      if (st.fbInfo) {
+        const i = st.fbInfo, db = [i.kindText];
+        if (st.durationSec) db.push(fmtDur(st.durationSec));
+        if (i.height) db.push(i.height + 'p');
+        if (i.author) db.push('avtor: ' + i.author);
+        if (i.clock) db.push('zaznano ' + i.clock);
+        if (i.uniq) db.push('oznaka ' + i.uniq);
+        if (st.size) db.push(ctx.fmtMB(st.size));
+        const d = document.createElement('span'); d.className = 'desc'; d.textContent = db.join(' · '); lab.appendChild(d);
+      }
       lab.title = st.hint || '';
       box.appendChild(lab);
     });
@@ -153,6 +170,11 @@ const PopupGen = (() => {
       await browser.storage.local.set({ gDismissed: d });
       $('genShowBtn').hidden = true;
       $('note').textContent = 'Plavajoči gumb bo spet viden po osvežitvi strani.';
+    });
+    $('filename').addEventListener('input', () => { edited = true; });
+    $('genFilterAll').addEventListener('click', async () => {
+      await browser.runtime.sendMessage({ type: 'ss-g-filter-clear', tabId }).catch(() => {});
+      sig = ''; ctx.refresh();
     });
     $('genStart').addEventListener('click', async () => {
       const cur = curStream();
