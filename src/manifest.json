@@ -30,6 +30,7 @@
     "webRequest",
     "downloads",
     "storage",
+    "menus",
     "unlimitedStorage",
     "clipboardWrite",
     "*://*.sharepoint.com/*",

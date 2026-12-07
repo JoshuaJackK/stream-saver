@@ -25,6 +25,8 @@ globalThis.SSGen = (function () {
   const FB_MSG_DENIED = 'Facebook ni dal celotnega posnetka (podpis URL je potekel ali je zahteva zavrnjena).';
   const FB_MSG_DRM = 'Facebookov posnetek je zaščiten (šifriran) – prenos ni mogoč.';
 
+  const FILTER_TTL_MS = 10 * 60 * 1000;
+  const MENU_ID = 'ss-save-this';
   function gstate(tabId) {
     let g = gtabs.get(tabId);
     if (!g) { g = { streams: new Map(), hidden: new Set(), job: null, notifyTimer: null }; gtabs.set(tabId, g); }
@@ -206,6 +208,11 @@ globalThis.SSGen = (function () {
       drm: fbs.some((e) => e.meta && e.meta.drm)
     };
   }
+  /** Avtor, ki ga je ob kliku prebral vsebinski skript (samo če je bil nedvoumen); sicer null. */
+  function groupAuthor(grp) {
+    const m = [grp.video, grp.audio].filter(Boolean).find((e) => e.author);
+    return m ? m.author : null;
+  }
   function fbView(grp, rank) {
     const primary = grp.video || grp.audio;
     const h = grp.height ? ' ' + grp.height + 'p' : '';
@@ -215,8 +222,13 @@ globalThis.SSGen = (function () {
     else quality = 'samo zvok';
     if (grp.ambiguous) note = 'Video in zvok ni mogoče zanesljivo povezati (' + grp.reason + '), zato sta ločena vnosa.';
     else if (grp.type === 'video') note = 'Zvok ni bil zaznan – shranjen bo samo video.';
+    const author = groupAuthor(grp);
+    const when = grp.firstSeen || primary.time || null;
+    const prov = SSFb.providerOf(primary.url), uniq = SSFb.uniqOf(primary.url);
     return {
       id: grp.primaryId, kind: 'mp4', kindLabel: 'Facebook', url: primary.url, host: hostOf(primary.url), hint: '',
+      fbInfo: { kindText: SSFb.kindText(grp.type), height: grp.height || null, author, detectedAt: when, clock: when ? SSFb.fmtClock(when) : '', uniq, provider: prov },
+      name: SSFb.buildFileName({ author, when, durationSec: grp.durationSec, kind: grp.type, provider: prov, uniq }),
       size: grp.size, durationSec: grp.durationSec, quality, variants: null, live: false, drm: null, audioOnly: grp.type === 'audio',
       flags: SSDetect.flags({ audioOnly: grp.type === 'audio', meta: { durationSec: grp.durationSec } }), score: 100 - rank * 10 - (grp.ambiguous ? 5 : 0),
       probing: false, note, fbType: grp.type
@@ -245,13 +257,23 @@ globalThis.SSGen = (function () {
     const g = gtabs.get(tabId);
     const own = g && !(deps && deps.hasStream(tabId));
     const groups = own ? fbGroups(g) : [];
-    const streams = own ? visibleStreams(g).map(view).concat(groups.map(fbView)).sort((a, b) => b.score - a.score) : [];
+    let streams = own ? visibleStreams(g).map(view).concat(groups.map(fbView)).sort((a, b) => b.score - a.score) : [];
+    // desni klik: zožen seznam (več ujemanj) ali celoten seznam s sporočilom (ni ujemanja); poteče po 10 minutah
+    let filter = null;
+    if (own && g.filter && Date.now() - g.filter.at < FILTER_TTL_MS) {
+      const total = streams.length;
+      if (g.filter.reason === 'ambiguous') {
+        const only = streams.filter((x) => g.filter.ids.includes(x.id));
+        if (only.length) streams = only;
+      }
+      filter = { reason: g.filter.reason, message: g.filter.message, shown: streams.length, total };
+    }
     const fst = own ? fbState(g) : { pending: 0, failed: 0, drm: false };
     const fbWarning = own && !groups.length && !fst.pending && fst.failed ? (fst.drm ? FB_MSG_DRM : FB_MSG_DENIED) : null;
     const job = g && g.job ? Object.assign({}, g.job, { ctrl: undefined }) : null;
     const title = tab && tab.title ? tab.title : '';
     return {
-      enabled, streams, mainId: streams.length ? streams[0].id : null, job, fbWarning, fbPending: fst.pending,
+      enabled, streams, filter, mainId: streams.length ? streams[0].id : null, job, fbWarning, fbPending: fst.pending,
       defaultName: SSDetect.nameFromTitle(SSMpd.titleFromTab ? SSMpd.titleFromTab(title) : title, 'posnetek'),
       pageHost: tab && tab.url ? hostOf(tab.url) : '', pageUrl: tab && tab.url ? tab.url : ''
     };
@@ -265,6 +287,7 @@ globalThis.SSGen = (function () {
       if (g.job.status === 'error') return { job: true, text: '!', color: '#c62828', title: 'Stream Saver – napaka pri prenosu' };
       if (g.job.status === 'done') return { job: true, text: 'OK', color: '#2e7d32', title: 'Stream Saver – prenos končan' };
     }
+    if (g.filter && Date.now() - g.filter.at < FILTER_TTL_MS) return { job: false, text: '?', color: '#e65100', title: 'Stream Saver – ' + g.filter.message };
     const n = visibleStreams(g).length + fbGroups(g).length;
     return n ? { job: false, text: '▼', color: '#2e7d32', title: `Stream Saver – zaznanih tokov: ${n}, klikni za prenos` } : null;
   }
@@ -375,7 +398,7 @@ globalThis.SSGen = (function () {
   async function startJob(tabId, opts) {
     const g = gstate(tabId);
     if (g.job && g.job.status === 'running') throw new Error('Prenos že teče.');
-    const entry = Array.from(g.streams.values()).find((e) => e.id === opts.streamId);
+    const entry = opts.entry || Array.from(g.streams.values()).find((e) => e.id === opts.streamId);
     if (!entry) throw new Error('Tok ni več na voljo – osveži stran in ga predvajaj ponovno.');
     if (entry.fb && entry.probe !== 'done') throw new Error('Facebookov posnetek se še preverja – počakaj trenutek in poskusi znova.');
     const tab = await browser.tabs.get(tabId).catch(() => null);
@@ -385,6 +408,8 @@ globalThis.SSGen = (function () {
     const sub = SSMpd.sanitizeSubfolder(opts.subfolder || '');
     const job = { status: 'running', done: 0, total: 0, bytes: 0, message: 'Pripravljam …', filename: name, ctrl, started: Date.now(), error: null, notes: [], warning: null };
     g.job = job;
+    g.filter = null;
+    if (opts.note) job.notes.push(opts.note);
     changed(tabId);
     let sink = null;
     let lastBadge = 0;
@@ -489,6 +514,77 @@ globalThis.SSGen = (function () {
     }
   }
 
+  // ---------------- kontekstni meni »Stream Saver: shrani ta video« ----------------
+  // Samo ob izrecnem kliku. Meni obstaja le, če API obstaja (Firefox: menus; v Chromu brez dovoljenja contextMenus ga ni).
+  let menuReady = false;
+  function menusApi() {
+    try { return (typeof browser !== 'undefined' && (browser.menus || browser.contextMenus)) || null; } catch (e) { return null; }
+  }
+  function setupMenu() {
+    const m = menusApi();
+    if (menuReady || !m || typeof m.create !== 'function' || !m.onClicked) return;
+    try {
+      m.create({ id: MENU_ID, title: 'Stream Saver: shrani ta video', contexts: ['video', 'audio', 'page', 'frame'], visible: enabled }, () => { try { void browser.runtime.lastError; } catch (e) { /* ignore */ } });
+      m.onClicked.addListener((info, tab) => { onMenuClicked(info, tab).catch((e) => LOG('meni', e && e.message)); });
+      menuReady = true;
+    } catch (e) { LOG('meni ni na voljo', e && e.message); }
+  }
+  function menuVisible(on) {
+    const m = menusApi();
+    if (!menuReady || !m || typeof m.update !== 'function') return;
+    try { Promise.resolve(m.update(MENU_ID, { visible: !!on })).catch(() => {}); } catch (e) { /* ignore */ }
+  }
+  function fmtSec(d) { return Number.isInteger(d) ? String(d) : (Math.round(d * 10) / 10).toString().replace('.', ','); }
+  async function openPopupSafe() {
+    try { if (browser.browserAction && browser.browserAction.openPopup) { await browser.browserAction.openPopup(); return true; } } catch (e) { /* ni dovoljeno */ }
+    return false;
+  }
+  async function onMenuClicked(info, tab) {
+    if (!info || info.menuItemId !== MENU_ID || !tab || tab.id == null) return;
+    const tabId = tab.id;
+    if (!enabled) { await openPopupSafe(); return; } // v oknu je gumb »Vklopi zaznavanje na vseh straneh«
+    const g = gstate(tabId);
+    let q = null;
+    try { q = await browser.tabs.sendMessage(tabId, { type: 'ss-g-ctx-query', targetElementId: info.targetElementId }, { frameId: info.frameId || 0 }); } catch (e) { q = null; }
+    if (!q || !q.ok) q = { ok: false, found: false };
+    const now = Number.isFinite(q.clickTime) ? q.clickTime : Date.now();
+    const all = fbGroups(g);
+    const d = SSFb.decide(all, { duration: q.duration, paused: q.paused, srcKind: q.srcKind, src: q.src, clickTime: now });
+    let name = null, authorLen = 0;
+    const author = q.author && typeof q.author === 'string' ? q.author : null;
+    if (d.decision === 'start' && author) { [d.picked.video, d.picked.audio].filter(Boolean).forEach((e) => { e.author = author; }); }
+    if (d.decision === 'start') {
+      const p = d.picked, primary = p.video || p.audio;
+      name = SSFb.buildFileName({ author: author || groupAuthor(p), when: SSFb.viewTime(p.firstSeen, now, p.durationSec), durationSec: p.durationSec, kind: p.type, provider: SSFb.providerOf(primary.url), uniq: SSFb.uniqOf(primary.url) });
+    } else if (d.decision === 'direct') {
+      let url = q.src;
+      try { const n = SSDetect.isFbCdnHost(new URL(url).hostname) ? SSDetect.normalizeFbUrl(url) : null; if (n) url = n.url; } catch (e) { /* ostane */ }
+      d.directUrl = url;
+      name = SSFb.buildFileName({ author, when: now, durationSec: q.duration, kind: 'video', provider: SSFb.providerOf(url), uniq: SSFb.uniqOf(url) });
+    }
+    authorLen = author ? author.length : 0;
+    dlog('ctxmenu', {
+      duration: q.duration || null, currentTime: q.currentTime || 0, paused: q.paused === undefined ? null : !!q.paused, srcKind: q.srcKind || null,
+      frameId: info.frameId || 0, found: !!q.found, groups: all.length, candidates: all.map((x) => x.durationSec ? Math.round(x.durationSec * 10) / 10 : null),
+      matches: d.matches.length, decision: d.decision, tiebreak: d.tiebreak, authorSrc: q.authorSrc || null, authorLen, nameLen: name ? name.length : 0
+    });
+    if (d.decision === 'start' || d.decision === 'direct') {
+      const st = await browser.storage.local.get(['subfolder', 'concurrency', 'saveAs']).catch(() => ({}));
+      const opts = { filename: name, subfolder: st.subfolder || '', mode: 'av', variantIndex: 0, concurrency: st.concurrency || 4, saveAs: !!st.saveAs };
+      if (d.decision === 'start') opts.streamId = d.picked.primaryId;
+      else {
+        if (SSFb.providerOf(d.directUrl)) opts.note = 'Prenesen je samo ta tok videa; če zvoka ni, ga predvajaj nekaj sekund in uporabi prenos iz okna.';
+        opts.entry = { id: -1, kind: 'mp4', key: 'direct', url: d.directUrl, frameId: info.frameId || 0, ext: 'mp4', audioOnly: false, fb: null, meta: null };
+      }
+      startJob(tabId, opts).catch((e) => { g.job = { status: 'error', error: e.message, message: e.message, done: 0, total: 0, bytes: 0, notes: [] }; changed(tabId); });
+      return;
+    }
+    if (d.decision === 'ambiguous') g.filter = { reason: 'ambiguous', ids: d.matches.map((x) => x.primaryId), message: 'Več posnetkov ima enako trajanje. Izberi pravega.', at: Date.now() };
+    else g.filter = { reason: 'none', ids: [], message: q.duration ? 'Za ta video nisem našel ujetega posnetka s trajanjem ' + fmtSec(q.duration) + ' s. Predvajaj ga nekaj sekund in poskusi znova.' : 'Trajanja tega videa nisem mogel prebrati. Predvajaj ga nekaj sekund in poskusi znova.', at: Date.now() };
+    changed(tabId);
+    await openPopupSafe(); // če ni dovoljeno, ostane značka »?« in sporočilo ob naslednjem odprtju okna
+  }
+
   // ---------------- dovoljenje in vklop ----------------
   const FILTER = { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other', 'object'] };
   async function register() {
@@ -498,7 +594,7 @@ globalThis.SSGen = (function () {
         await browser.scripting.registerContentScripts([{
           id: 'ss-generic',
           matches: ['http://*/*', 'https://*/*'],
-          js: ['lib/compat.js', 'content-generic.js'],
+          js: ['lib/compat.js', 'lib/fbauthor.js', 'content-generic.js'],
           allFrames: true,
           matchOriginAsFallback: true,
           runAt: 'document_idle'
@@ -511,7 +607,7 @@ globalThis.SSGen = (function () {
       try { await browser.scripting.unregisterContentScripts({ ids: ['ss-generic'] }); } catch (e) { /* ignore */ }
     }
       registered = await browser.contentScripts.register({
-        matches: ['http://*/*', 'https://*/*'], js: [{ file: '/content-generic.js' }],
+        matches: ['http://*/*', 'https://*/*'], js: [{ file: '/lib/fbauthor.js' }, { file: '/content-generic.js' }],
         allFrames: true, matchAboutBlank: true, runAt: 'document_idle'
       });
     } catch (e) { LOG('registracija skripte ni uspela', e && e.message); }
@@ -523,6 +619,7 @@ globalThis.SSGen = (function () {
     } catch (e) { LOG('webRequest <all_urls> ni na voljo', e && e.message); return; }
     enabled = true;
     await register();
+    menuVisible(true);
     LOG('splošno zaznavanje vklopljeno');
     for (const id of gtabs.keys()) changed(id);
   }
@@ -532,6 +629,7 @@ globalThis.SSGen = (function () {
     try { browser.webRequest.onHeadersReceived.removeListener(onHeaders); } catch (e) { /* ignore */ }
     if (registered) { try { await registered.unregister(); } catch (e) { /* ignore */ } registered = null; }
     for (const [id, g] of gtabs) { if (!(g.job && g.job.status === 'running')) gtabs.delete(id); if (deps) deps.setBadge(id); }
+    menuVisible(false);
     LOG('splošno zaznavanje izklopljeno');
   }
   async function hasPermission() {
@@ -544,6 +642,7 @@ globalThis.SSGen = (function () {
     try {
       if (typeof SSFb !== 'undefined' && typeof browser !== 'undefined' && browser.storage && browser.storage.local) diag = SSFb.createDiag({ storage: browser.storage.local });
     } catch (e) { diag = null; }
+    setupMenu();
     refresh();
     try {
       browser.permissions.onAdded.addListener(() => { refresh(); });
@@ -590,6 +689,12 @@ globalThis.SSGen = (function () {
       if (msg.op === 'clear') return diag.clear().then(() => info());
       if (msg.op === 'export') return diag.exportJson().then(async (text) => info({ text }));
       return diag.ready.then(() => info());
+    }
+    if (msg.type === 'ss-g-filter-clear') {
+      const g = gtabs.get(tabIdOf());
+      if (g) g.filter = null;
+      changed(tabIdOf());
+      return Promise.resolve(true);
     }
     if (msg.type === 'ss-g-reset') {
       const tabId = tabIdOf();
