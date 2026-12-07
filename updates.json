@@ -51,6 +51,11 @@
           "version": "1.2.9",
           "update_link": "https://github.com/JoshuaJackK/stream-saver/releases/download/v1.2.9/stream-saver-1.2.9.xpi",
           "update_hash": "sha256:3efc41077ddb122c631b98ef09af5540164fbf9fad83a170acc83b92b822b9c5"
+        },
+        {
+          "version": "1.2.10",
+          "update_link": "https://github.com/JoshuaJackK/stream-saver/releases/download/v1.2.10/stream-saver-1.2.10.xpi",
+          "update_hash": "sha256:b8e6d67865bd3149424cd8dec4fe55fd7438720d7c161031d6a0d9d6826d1332"
         }
       ]
     }
